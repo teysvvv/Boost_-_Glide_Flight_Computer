@@ -41,7 +41,11 @@ void DataLogger::writeHeader() {
                     "LowG_gx,LowG_gy,LowG_gz,"
                     "LowG_mx,LowG_my,LowG_mz,"
                     "LowG_roll,LowG_pitch,LowG_yaw,"
-                    "VelG_x,VelG_y,VelG_z,"
+                    "AgLow_x,AgLow_y,AgLow_z,"
+                    "AgHigh_x,AgHigh_y,AgHigh_z,"
+                    "VLow_x,VLow_y,VLow_z,"
+                    "VHigh_x,VHigh_y,VHigh_z,"
+                    "VBaro,"
                     "Pressure,Temperature,Altitude"
                     "GPS_Lat,GPS_Lon,GPS_Alt,GPS_Sats,GPS_HDOP,"
                     "GPS_PosX,GPS_PosY,GPS_PosZ,GPS_Bearing,GPS_MaxZ,GPS_GroundDistance,GPS_Timestamp");
@@ -56,12 +60,16 @@ DataLoggerError DataLogger::logData(const LogRecord& rec) {
     if (!initialized) return DataLoggerError::NOT_INITIALIZED;
 
     size_t written = dataFile.printf("%lu,"
+                                   "%.3f,%.3f,%.3f,"
                                     "%.3f,%.3f,%.3f,"
                                     "%.3f,%.3f,%.3f,"
                                     "%.3f,%.3f,%.3f,"
                                     "%.3f,%.3f,%.3f,"
                                     "%.3f,%.3f,%.3f,"
                                     "%.3f,%.3f,%.3f,"
+                                    "%.3f,%.3f,%.3f,"
+                                    "%.3f,%.3f,%.3f,"
+                                    "%.3f,"
                                     "%.2f,%.2f,%.2f,"
                                     "%.6f,%.6f,%.1f,%d,%.1f,"
                                     "%.1f,%.1f,%.1f,%.1f,%.1f,%.1f,%s\n",
@@ -71,7 +79,11 @@ DataLoggerError DataLogger::logData(const LogRecord& rec) {
                                     rec.lowG_gx, rec.lowG_gy, rec.lowG_gz,
                                     rec.lowG_mx, rec.lowG_my, rec.lowG_mz,
                                     rec.lowG_roll, rec.lowG_pitch, rec.lowG_yaw,
-                                    rec.vel_g_x, rec.vel_g_y, rec.vel_g_z,
+                                    rec.agLow_x, rec.agLow_y, rec.agLow_z,
+                                    rec.agHigh_x, rec.agHigh_y, rec.agHigh_z,
+                                    rec.vLow_x, rec.vLow_y, rec.vLow_z,
+                                    rec.vHigh_x, rec.vHigh_y, rec.vHigh_z,
+                                    rec.vBaro,
                                     rec.pressure, rec.temperature, rec.altitude,
                                     rec.gps_lat, rec.gps_lon, rec.gps_alt, rec.gps_sats, rec.gps_hdop,
                                     rec.gps_pos_x, rec.gps_pos_y, rec.gps_pos_z, rec.gps_bearing, rec.gps_max_z, rec.gps_ground_distance, rec.gps_timestamp);
