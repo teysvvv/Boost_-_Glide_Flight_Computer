@@ -18,7 +18,11 @@ struct LogRecord {
     float lowG_gx, lowG_gy, lowG_gz;
     float lowG_mx, lowG_my, lowG_mz;
     float lowG_roll, lowG_pitch, lowG_yaw;
-    float vel_g_x, vel_g_y, vel_g_z;
+    float agLow_x, agLow_y, agLow_z;       // low-g global accel, m/s^2
+    float agHigh_x, agHigh_y, agHigh_z;    // high-g global accel, m/s^2
+    float vLow_x, vLow_y, vLow_z;       // low-g global velocity, m/s
+    float vHigh_x, vHigh_y, vHigh_z;    // high-g global
+    float vBaro;                        // barometric vertical velocity, m/s
     float pressure, temperature, altitude;
     float gps_lat, gps_lon, gps_alt, gps_sats, gps_hdop, gps_pos_x, gps_pos_y, gps_pos_z, gps_bearing, gps_max_z, gps_ground_distance;
     char gps_timestamp[20];
