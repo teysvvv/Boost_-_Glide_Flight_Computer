@@ -8,41 +8,93 @@
 #include "sensors/LowG.h"
 #include "sensors/GPS.h"
 #include "../common/math3d.h"
-#include "Estimation/VelocityEstimator.h"
+#include "Estimation/FrameRef.h"
+#include "Estimation/AcceEstimator.h"
+#include "Estimation/AccelerometerVelocity.h"
+#include "Estimation/BaroVelocity.h"
 
-fc::VelocityEstimator estLow;   // one estimator for the BNO055 accelerometer
-uint32_t lastT_us = 0;          // timestamp of the previous BNO055 read
+// ---- test switches ----
+const bool  DISABLE_PAD_RESET = true;    // true for elevator and walking tests
+const float LATCH_ACC = 20.0f;           // m/s^2; use 1.0 for the walking test
+
+fc::AccelEstimator estLow;
+fc::AccelEstimator estHigh;
+fc::AccelerometerVelocity velLow;
+fc::AccelerometerVelocity velHigh;
+fc::BaroVelocity velBaro;
+
+bool flying = false;
+int launchCount = 0;
+uint32_t lastT_us = 0;
+unsigned long lastPrint = 0;
 
 DataLogger logger;
-bool loggerOk = false;    // did the SD card initialize and open a file?
-unsigned long lastFlush = 0;  // timestamp of the last log
+bool loggerOk = false;
+unsigned long lastFlush = 0;
 
-bool highOk = false;      // did the ADXL375 start?
-bool lowOk = false;       // did the BNO055 start?
-bool baroOk = false;      // did the BME280 start and calibrate?
-bool gpsOk = false;       // did the GPS start?
+bool highOk = false;
+bool lowOk = false;
+bool baroOk = false;
+bool gpsOk = false;
+
+fc::Vec3 lowAccel() {
+  LowGVec a = lowG.getAcceleration();
+  return fc::Vec3(a.x * fc::STD_GRAVITY, a.y * fc::STD_GRAVITY, a.z * fc::STD_GRAVITY);
+}
+
+fc::Vec3 highAccel() {
+  HighGData h = highG.getData();
+  return fc::Vec3(h.ax * fc::STD_GRAVITY, h.ay * fc::STD_GRAVITY, h.az * fc::STD_GRAVITY);
+}
+
+fc::Mat3 readR() {
+  LowGQuaternion qs = lowG.getQuaternion();
+  fc::Quat q = fc::quat_normalize(fc::Quat(qs.qw, qs.qx, qs.qy, qs.qz));
+  return fc::quat_to_R(q);
+}
+
+void setGravity(fc::AccelEstimator& est, const fc::RestCalibrator& cal, const char* name) {
+  fc::RestResult r = cal.result();
+  fc::Vec3 g = r.valid ? r.g_g : fc::Vec3(0.0f, 0.0f, -fc::STD_GRAVITY);
+  est.init(g);
+  Serial.printf("%s g_g = %.3f %.3f %.3f  %s\n", name, g.x, g.y, g.z,
+                r.valid ? "calibrated" : "FAILED, using default");
+}
+
+void calibrateGravity() {
+  const int N = 200;
+  fc::RestCalibrator calLow, calHigh;
+  calLow.begin(N);
+  calHigh.begin(N, 1.0f, 1.2f);
+
+  Serial.println("Calibrating, keep still...");
+  for (int i = 0; i < N; i++) {
+    lowG.update();
+    fc::Mat3 R = readR();
+    calLow.add(lowAccel(), R);
+    if (highOk) {
+      highG.update();
+      calHigh.add(highAccel(), R);
+    }
+    delay(10);
+  }
+
+  setGravity(estLow, calLow, "low-g");
+  if (highOk) setGravity(estHigh, calHigh, "high-g");
+}
 
 void setup() {
   Serial.begin(115200);
   Wire.begin(I2C_PIN_SDA, I2C_PIN_SCL);
   SPI.begin(SD_SCK_PIN, SD_MISO_PIN, SD_MOSI_PIN, SD_CS_PIN);
-  delay(1000);                                  // give the serial monitor time to connect
-//highg initialize
-  if (highG.init() == HighGError::NO_ERROR) {
-    highOk = true;
-    Serial.println("ADXL375 ready");
-  } else {
-    Serial.println("ADXL375 not connected");
-  }
-//lowg initialize
-  if (lowG.init() == LowGError::NO_ERROR) {
-    lowOk = true;
-    Serial.println("BNO055 ready");
-    estLow.init(fc::Vec3(0.0f, 0.0f, -9.81f));   // TEMPORARY hardcoded gravity, z axis up
-  } else {
-    Serial.println("BNO055 not connected");
-  }
-//baro initialize
+  delay(1000);
+
+  highOk = (highG.init() == HighGError::NO_ERROR);
+  Serial.println(highOk ? "ADXL375 ready" : "ADXL375 not connected");
+
+  lowOk = (lowG.init() == LowGError::NO_ERROR);
+  Serial.println(lowOk ? "BNO055 ready" : "BNO055 not connected");
+
   if (barometer.init() == BaroError::NO_ERROR &&
       barometer.calibrateGround() == BaroError::NO_ERROR) {
     baroOk = true;
@@ -50,7 +102,7 @@ void setup() {
   } else {
     Serial.println("BME280 not connected");
   }
-//datalog initialize
+
   DataLoggerError sdErr = logger.init();
   if (sdErr == DataLoggerError::NO_ERROR) {
     loggerOk = true;
@@ -60,64 +112,90 @@ void setup() {
   } else {
     Serial.println("Data logger not ready: could not open file");
   }
-//gps initialize
-  #ifdef USE_GPS
+
+#ifdef USE_GPS
   gps.begin(GPS_SERIAL, GPS_BAUD);
   gpsOk = true;
   Serial.println("GPS ready");
-  #endif
+#endif
+
+  if (lowOk) {
+    delay(1000);          // let the BNO055 orientation settle
+    calibrateGravity();
+  }
+  velLow.reset();
+  velHigh.reset();
+  velBaro.reset();
 }
 
 void loop() {
-  //highG
+
+  fc::Vec3 agL(NAN, NAN, NAN);
+  fc::Vec3 agH(NAN, NAN, NAN);
+  fc::Vec3 vLow(NAN, NAN, NAN);
+  fc::Vec3 vHigh(NAN, NAN, NAN);
+  float vBaro = NAN;
+
   if (highOk) {
-    highG.update();                             // read the chip, store the sample
-    HighGData h = highG.getData();              // get the stored sample
-    Serial.printf("high-g acc  x=%.2f y=%.2f z=%.2f g  |a|=%.2f g\n",
-                  h.ax, h.ay, h.az, highG.getMagnitude());
+    highG.update();
   }
-  //lowG
+
   if (lowOk) {
     lowG.update();
-    LowGVec a = lowG.getAcceleration();
     LowGVec g = lowG.getGyroscope();
-    LowGVec m = lowG.getMagnetic();
-    LowGOrientation o = lowG.getOrientation();
-    Serial.printf("low-g acc   x=%.2f y=%.2f z=%.2f g\n", a.x, a.y, a.z);
-    Serial.printf("gyro    x=%.1f y=%.1f z=%.1f deg/s\n", g.x, g.y, g.z);
-    Serial.printf("mag     x=%.1f y=%.1f z=%.1f uT\n", m.x, m.y, m.z);
-    Serial.printf("orient  roll=%.1f pitch=%.1f yaw=%.1f deg\n", o.roll, o.pitch, o.yaw);
+
+    fc::Mat3 R = readR();
+    agL = estLow.update(lowAccel(), R);
+    if (highOk) agH = estHigh.update(highAccel(), R);
+
+    uint32_t now = micros();
+    float dt = (lastT_us == 0) ? 0.0f : (now - lastT_us) * 1e-6f;
+    lastT_us = now;
+
+    fc::Vec3 w_b(g.x * 0.0174533f, g.y * 0.0174533f, g.z * 0.0174533f);
+    bool still = (fc::vec_norm(agL) < 0.5f) && (fc::vec_norm(w_b) < 0.05f);
+
+    if (fc::vec_norm(agL) > LATCH_ACC) {
+      if (++launchCount >= 3) flying = true;
+    } else {
+      launchCount = 0;
+    }
+
+    if (!DISABLE_PAD_RESET && !flying && still) {
+      velLow.reset();
+      velHigh.reset();
+    } else {
+      velLow.update(agL, dt);
+      if (highOk) velHigh.update(agH, dt);
+    }
+    vLow = velLow.velocity();
+    if (highOk) vHigh = velHigh.velocity();
+      Serial.printf("a_g low  %.2f %.2f %.2f | v low  %.2f %.2f %.2f\n",
+                    agL.x, agL.y, agL.z, vLow.x, vLow.y, vLow.z);
+      if (highOk) {
+        Serial.printf("a_g high %.2f %.2f %.2f | v high %.2f %.2f %.2f\n",
+                      agH.x, agH.y, agH.z, vHigh.x, vHigh.y, vHigh.z);
+    }
   }
-  //baro
+
   if (baroOk) {
     if (barometer.update() == BaroError::NO_ERROR) {
-      Serial.printf("baro    p=%.2f hPa  T=%.1f C  alt=%.2f m\n",
-                    barometer.getPressure(), barometer.getTemperature(),
-                    barometer.getAltitude());
-    } else {
-      Serial.println("baro read failed");
+      vBaro = velBaro.update(barometer.getAltitude(), micros() * 1e-6f);
+        Serial.printf("baro  alt=%.2f m  p=%.2f hPa  v=%.2f m/s\n",
+                      barometer.getAltitude(), barometer.getPressure(), vBaro);
     }
   }
-if (gpsOk) {
-  gps.update();
-  if (gps.hasValidFix()) {
-    Serial.printf("GPS     lat=%.6f lon=%.6f alt=%.1f m  sats=%d  HDOP=%.1f\n",
-                  gps.getLat(), gps.getLon(), gps.getAlt(),
-                  gps.getNumSats(), gps.getHDOP());
-    if (gps.hasHome()) {
-      Serial.printf("        pos=%+.1f,%+.1f,%+.1f m  maxZ=%.1f m  ground=%.1f m  brg=%.1f deg\n",
-                    gps.getPosX(), gps.getPosY(), gps.getPosZ(), gps.getMaxZ(),
-                    gps.getGroundDistance(), gps.getBearing());
-    }
-    
-    String ts = gps.getCambodiaTimestamp();            // one call, one String
-    Serial.printf("        Cambodia time: %s\n", ts.c_str());
-  } else {
-    Serial.println("GPS     no valid fix");
-  }
-  delay(100);
+
+  if (gpsOk) {
+    gps.update();
+      if (gps.hasValidFix()) {
+        Serial.printf("GPS   lat=%.6f lon=%.6f sats=%d\n",
+                      gps.getLat(), gps.getLon(), gps.getNumSats());
+      } else {
+        Serial.println("GPS   no valid fix");
+      }
 }
-  //data logger
+
   if (loggerOk) {
     LogRecord rec;
     rec.timestamp = millis();
@@ -133,37 +211,29 @@ if (gpsOk) {
       LowGVec a = lowG.getAcceleration();
       LowGVec g = lowG.getGyroscope();
       LowGVec m = lowG.getMagnetic();
+      LowGOrientation o = lowG.getOrientation();
       rec.lowG_ax = a.x;  rec.lowG_ay = a.y;  rec.lowG_az = a.z;
       rec.lowG_gx = g.x;  rec.lowG_gy = g.y;  rec.lowG_gz = g.z;
       rec.lowG_mx = m.x;  rec.lowG_my = m.y;  rec.lowG_mz = m.z;
-      LowGOrientation o = lowG.getOrientation();
       rec.lowG_roll = o.roll;
       rec.lowG_pitch = o.pitch;
       rec.lowG_yaw = o.yaw;
-    // build the quaternion and rotation matrix (same R for everything)
-      LowGQuaternion qs = lowG.getQuaternion();
-      fc::Quat q = fc::quat_normalize(fc::Quat(qs.w, qs.x, qs.y, qs.z));
-      fc::Mat3 R = fc::quat_to_R(q);    // assumed body -> global; the tilt test confirms it
-
-    // convert units once, here
-      fc::Vec3 f_b(a.x * 9.81f,      a.y * 9.81f,      a.z * 9.81f);       // g -> m/s^2
-      fc::Vec3 w_b(g.x * 0.0174533f, g.y * 0.0174533f, g.z * 0.0174533f);  // deg/s -> rad/s
-
-    // dt from the sensor timestamps
-      uint32_t now = lowG.getData().timestamp_us;
-      float dt = (lastT_us == 0) ? 0.0f : (now - lastT_us) * 1e-6f;
-      lastT_us = now;
-
-      fc::EstimatorOutput est = estLow.update(f_b, w_b, R, dt);
-
-    Serial.printf("vel_g   x=%.3f y=%.3f z=%.3f m/s   chk=%.5f\n",
-                  est.v_g.x, est.v_g.y, est.v_g.z, est.check_err);
+      rec.agLow_x  = agL.x;  rec.agLow_y  = agL.y;  rec.agLow_z  = agL.z;
+      rec.agHigh_x = agH.x;  rec.agHigh_y = agH.y;  rec.agHigh_z = agH.z;
+      rec.vLow_x  = vLow.x;  rec.vLow_y  = vLow.y;  rec.vLow_z  = vLow.z;
+      rec.vHigh_x = vHigh.x; rec.vHigh_y = vHigh.y; rec.vHigh_z = vHigh.z;
     } else {
       rec.lowG_ax = rec.lowG_ay = rec.lowG_az = NAN;
       rec.lowG_gx = rec.lowG_gy = rec.lowG_gz = NAN;
       rec.lowG_mx = rec.lowG_my = rec.lowG_mz = NAN;
       rec.lowG_roll = rec.lowG_pitch = rec.lowG_yaw = NAN;
+      rec.agLow_x  = rec.agLow_y  = rec.agLow_z  = NAN;
+      rec.agHigh_x = rec.agHigh_y = rec.agHigh_z = NAN;
+      rec.vLow_x  = rec.vLow_y  = rec.vLow_z  = NAN;
+      rec.vHigh_x = rec.vHigh_y = rec.vHigh_z = NAN;
     }
+    rec.vBaro = vBaro;
+
     if (baroOk) {
       rec.pressure    = barometer.getPressure();
       rec.temperature = barometer.getTemperature();
@@ -171,6 +241,7 @@ if (gpsOk) {
     } else {
       rec.pressure = rec.temperature = rec.altitude = NAN;
     }
+
     bool fix  = gpsOk && gps.hasValidFix();
     bool home = fix && gps.hasHome();
 
@@ -194,6 +265,7 @@ if (gpsOk) {
     } else {
       rec.gps_timestamp[0] = '\0';
     }
+
     if (logger.logData(rec) != DataLoggerError::NO_ERROR) {
       Serial.println("SD write failed");
     }
@@ -202,4 +274,5 @@ if (gpsOk) {
       lastFlush = millis();
     }
   }
+  // no delay(): the loop now runs as fast as the sensors allow
 }
