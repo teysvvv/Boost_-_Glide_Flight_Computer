@@ -23,9 +23,13 @@ struct LogRecord {
     float vLow_x, vLow_y, vLow_z;       // low-g global velocity, m/s
     float vHigh_x, vHigh_y, vHigh_z;    // high-g global
     float vBaro;                        // barometric vertical velocity, m/s
+    float kf_h, kf_v, comp_v;           // fused height and velocities  
     float pressure, temperature, altitude;
-    float gps_lat, gps_lon, gps_alt, gps_sats, gps_hdop, gps_pos_x, gps_pos_y, gps_pos_z, gps_bearing, gps_max_z, gps_ground_distance;
-    char gps_timestamp[20];
+    float gps_lat, gps_lon, gps_alt;
+    int   gps_sats;                        // was float, but printed with %d
+    float gps_hdop, gps_pos_x, gps_pos_y, gps_pos_z;
+    float gps_bearing, gps_max_z, gps_ground_distance;
+    char  gps_timestamp[20];
 };
 
 class DataLogger {
