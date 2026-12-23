@@ -46,7 +46,8 @@ void DataLogger::writeHeader() {
                     "VLow_x,VLow_y,VLow_z,"
                     "VHigh_x,VHigh_y,VHigh_z,"
                     "VBaro,"
-                    "Pressure,Temperature,Altitude"
+                    "KF_H,KF_V,Comp_V,"
+                    "Pressure,Temperature,Altitude,"
                     "GPS_Lat,GPS_Lon,GPS_Alt,GPS_Sats,GPS_HDOP,"
                     "GPS_PosX,GPS_PosY,GPS_PosZ,GPS_Bearing,GPS_MaxZ,GPS_GroundDistance,GPS_Timestamp");
 }
@@ -60,7 +61,7 @@ DataLoggerError DataLogger::logData(const LogRecord& rec) {
     if (!initialized) return DataLoggerError::NOT_INITIALIZED;
 
     size_t written = dataFile.printf("%lu,"
-                                   "%.3f,%.3f,%.3f,"
+                                    "%.3f,%.3f,%.3f,"
                                     "%.3f,%.3f,%.3f,"
                                     "%.3f,%.3f,%.3f,"
                                     "%.3f,%.3f,%.3f,"
@@ -70,6 +71,7 @@ DataLoggerError DataLogger::logData(const LogRecord& rec) {
                                     "%.3f,%.3f,%.3f,"
                                     "%.3f,%.3f,%.3f,"
                                     "%.3f,"
+                                    "%.3f,%.3f,%.3f,"
                                     "%.2f,%.2f,%.2f,"
                                     "%.6f,%.6f,%.1f,%d,%.1f,"
                                     "%.1f,%.1f,%.1f,%.1f,%.1f,%.1f,%s\n",
@@ -84,10 +86,10 @@ DataLoggerError DataLogger::logData(const LogRecord& rec) {
                                     rec.vLow_x, rec.vLow_y, rec.vLow_z,
                                     rec.vHigh_x, rec.vHigh_y, rec.vHigh_z,
                                     rec.vBaro,
+                                    rec.kf_h, rec.kf_v, rec.comp_v,
                                     rec.pressure, rec.temperature, rec.altitude,
                                     rec.gps_lat, rec.gps_lon, rec.gps_alt, rec.gps_sats, rec.gps_hdop,
                                     rec.gps_pos_x, rec.gps_pos_y, rec.gps_pos_z, rec.gps_bearing, rec.gps_max_z, rec.gps_ground_distance, rec.gps_timestamp);
-
     if (written == 0) return DataLoggerError::WRITE_FAILED;
     return DataLoggerError::NO_ERROR;
 }
