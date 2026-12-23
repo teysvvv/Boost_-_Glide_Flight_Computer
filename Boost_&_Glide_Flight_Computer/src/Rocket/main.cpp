@@ -12,6 +12,7 @@
 #include "Estimation/AcceEstimator.h"
 #include "Estimation/AccelerometerVelocity.h"
 #include "Estimation/BaroVelocity.h"
+#include "fuse/VelocityFusion.h"
 
 // ---- test switches ----
 const bool  DISABLE_PAD_RESET = true;    // true for elevator and walking tests
@@ -22,6 +23,10 @@ fc::AccelEstimator estHigh;
 fc::AccelerometerVelocity velLow;
 fc::AccelerometerVelocity velHigh;
 fc::BaroVelocity velBaro;
+fc::VelocityFusion fusion;
+
+float lastVBaro = NAN;   // kept between loops
+int baroSamples = 0;
 
 bool flying = false;
 int launchCount = 0;
@@ -126,6 +131,7 @@ void setup() {
   velLow.reset();
   velHigh.reset();
   velBaro.reset();
+  fusion.reset();
 }
 
 void loop() {
@@ -153,6 +159,13 @@ void loop() {
     lastT_us = now;
 
     fc::Vec3 w_b(g.x * 0.0174533f, g.y * 0.0174533f, g.z * 0.0174533f);
+    // high-g takes over when any low-g axis nears its 4 g limit (reading is in g)
+    LowGVec aRaw = lowG.getAcceleration();
+    bool useHigh = highOk && (fabsf(aRaw.x) > 3.5f || fabsf(aRaw.y) > 3.5f || fabsf(aRaw.z) > 3.5f);
+    if (dt > 0.0f && dt < 0.2f) {
+      fusion.predict(useHigh ? agH.z : agL.z, dt, lastVBaro);
+    }
+
     bool still = (fc::vec_norm(agL) < 0.5f) && (fc::vec_norm(w_b) < 0.05f);
 
     if (fc::vec_norm(agL) > LATCH_ACC) {
@@ -181,6 +194,11 @@ void loop() {
   if (baroOk) {
     if (barometer.update() == BaroError::NO_ERROR) {
       vBaro = velBaro.update(barometer.getAltitude(), micros() * 1e-6f);
+      // wait for the fit window to fill (some samples may be skipped, so wait 2x)
+      if (++baroSamples >= 2 * fc::BaroVelocity::N) lastVBaro = vBaro;
+      fusion.correct(barometer.getAltitude());
+      Serial.printf("KF h=%.2f v=%.2f | comp v=%.2f\n",
+                    fusion.kalmanH(), fusion.kalmanV(), fusion.compV());
         Serial.printf("baro  alt=%.2f m  p=%.2f hPa  v=%.2f m/s\n",
                       barometer.getAltitude(), barometer.getPressure(), vBaro);
     }
@@ -233,6 +251,9 @@ void loop() {
       rec.vHigh_x = rec.vHigh_y = rec.vHigh_z = NAN;
     }
     rec.vBaro = vBaro;
+    rec.kf_h   = fusion.kalmanH();
+    rec.kf_v   = fusion.kalmanV();
+    rec.comp_v = fusion.compV();
 
     if (baroOk) {
       rec.pressure    = barometer.getPressure();
