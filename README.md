@@ -40,25 +40,38 @@ All pin definitions are in `config.h`. The schematic is drawn in KiCad.
 ## Project Structure
 
 ```
-STRIKE_Flight_Computer/
-├── platformio.ini
-├── src/
-│   ├── config.h          # Pin definitions and settings
-│   ├── DataLogger.cpp         
-│   ├── Datalogger.h
-│   └── main.cpp
-├── ── sensors/
-│      ├── Barometer.cpp
-│      ├── Barometer.h
-│      ├── Barometer.cpp
-│      ├── Barometer.h
-│      ├── GPS.cpp
-│      ├── GPS.h
-│      ├── HighG.cpp
-│      ├── HighG.h
-│      ├── LowG.cpp
-│      └── LowG.h
-└── README.md
+Boost_-_Glide_Flight_Computer/
+├── README.md
+└── Boost_&_Glide_Flight_Computer/       # PlatformIO project
+    ├── platformio.ini
+    ├── include/
+    ├── lib/
+    ├── test/
+    └── src/
+        ├── common/                      # Shared math and types
+        │   ├── math3d.cpp / .h
+        │   └── types.h
+        ├── ground/                      # Ground station (planned)
+        │   └── ground.md
+        └── Rocket/                      # Flight computer
+            ├── main.cpp
+            ├── config.h                 # Pins and settings
+            ├── DataLogger.cpp / .h
+            ├── Estimation/
+            │   ├── AcceEstimator.cpp / .h
+            │   ├── AccelerometerVelocity.cpp / .h
+            │   ├── BaroVelocity.cpp / .h
+            │   └── FrameRef.cpp / .h
+            ├── fuse/                    # Sensor fusion
+            │   ├── KalmanVelocity.h
+            │   ├── ComplementaryVelocity.h
+            │   ├── VelocityFusion.cpp / .h
+            │   └── fused.md
+            └── sensors/
+                ├── barometer.cpp / .h
+                ├── GPS.cpp / .h
+                ├── HighG.cpp / .h
+                └── LowG.cpp / .h
 ```
 
 ## Software Design
