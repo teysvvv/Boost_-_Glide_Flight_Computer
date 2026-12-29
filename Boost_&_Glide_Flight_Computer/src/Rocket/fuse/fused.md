@@ -1,123 +1,127 @@
-# Velocity estimation spec (Option A)
+# Velocity estimation spec
 
-This file is the source of truth. The code in Estimation/ follows it.
+This file describes the code as of commit `81aa4f1` (2026-12-29). It replaces the Option A spec.
+
+## Build status: mid-refactor, will not compile
+
+The complementary filter was removed, but some references remain.
+
+| Where | Problem |
+|---|---|
+| `fuse/VelocityFusion.h` | still includes the deleted `ComplementaryVelocity.h` |
+| `fuse/VelocityFusion.h` / `.cpp` | header declares `reset()`, `.cpp` defines `reset(float h0)` |
+| `fuse/VelocityFusion.cpp` | calls `kalman_.reset(h0)`, but `KalmanVelocity::reset()` takes no argument |
+| `main.cpp` | calls `fusion.predict(a, dt, lastVBaro)` with 3 arguments; it takes 2 |
+| `main.cpp` | still calls `fusion.compV()` and fills `rec.comp_v` |
 
 ## Conventions
 
 ```
-WORLD FRAME: ENU (x=East, y=North, z=Up)     <- verify the BNO055 world axes with the flat-board test
-UNITS:       m/s^2, rad/s, seconds           <- convert in the drivers / main.cpp BEFORE the math, never inside it
-G_UP:        [0, 0, +9.81]                   <- what a still accelerometer reads (world frame)
-G_VEC:       [0, 0, -9.81]                   <- the gravity vector itself: points down, -z in ENU. G_VEC = -G_UP
-QUATERNION:  q = (w, x, y, z), assumed body -> world   <- direction UNCONFIRMED, settled by the tilt test
-R:           R_gb = body -> world. Its inverse is transpose(R), because R is orthogonal.
+WORLD FRAME: z up, gravity default (0, 0, -9.81)   <- NOT yet NED; x/y directions unverified
+UNITS:       m/s^2, rad/s, m, s
+QUATERNION:  (w, x, y, z), used as body -> world   <- confirm with a tilt test
+R_gb:        body -> world
+g_g:         gravity in the world frame (points down)
+a_b:         accelerometer reading, body frame
+a_g:         acceleration, world frame
 ```
 
-## Physics (why the formulas are what they are)
+The drivers return acceleration in g and gyro in deg/s. `main.cpp` converts both before the math.
+
+## Physics
+
+1. Velocity in the two frames: `v_g = R v_b`.
+2. Differentiate with the product rule: `a_g = R_dot v_b + R v_b_dot`.
+3. Substitute `R_dot = R [w]x`: `a_g = R (w x v_b + v_b_dot)`.
+4. The accelerometer measures specific force, not `v_b_dot`: `a_b = v_b_dot + w x v_b - R^T g_g`.
+5. Solve for `v_b_dot`: `v_b_dot = a_b + R^T g_g - w x v_b`.
+6. Substitute step 5 into step 3. `+ w x v_b` and `- w x v_b` cancel, leaving `a_g = R (a_b + R^T g_g)`.
+7. `R` is a rotation, so `R R^T = I`. Result: `a_g = R a_b + g_g`.
+
+The code uses step 7 directly (`AccelEstimator`). It needs no `v_b` and no gyro.
+
+## Rest calibration (`Estimation/FrameRef`)
 
 ```
-v_world = R * v_body
-differentiate (product rule, R_dot = R [w]x):
-    a_world = R (w x v_body) + R v_dot_body                    <- the senior's formula
-the accelerometer does NOT output v_dot_body. It outputs specific force:
-    f_body  = v_dot_body + w x v_body - g_body                 (g_body = R^T * G_VEC)
-solve for v_dot_body:
-    v_dot_body = f_body + g_body - w x v_body
-substitute (the w x v_body terms cancel):
-    a_world = R f_body + G_VEC                                 <- Option B, the shortcut
-Option A computes the long form (needs v_body) and returns v_body as a by-product.
-Option B is used as a debug cross-check only.
+200 samples, 10 ms apart, after a 1 s settle
+g_g    = average of ( -R_gb * a_b )
+spread = largest per-axis standard deviation of a_b
+valid  = enough samples AND spread <= 1.0 AND | |g_g| - 9.81 | <= tol
+         tol = 0.5 (low-g), 1.2 (high-g)
+if not valid: g_g = (0, 0, -9.81)
 ```
 
-## Math helpers (common/math3d)
+Each accelerometer gets its own `g_g`, so a constant offset is absorbed for the calibration pose only. It does not rotate with the board, so error returns when the board tilts.
+
+## Accelerometer velocity (`Estimation/AccelerometerVelocity`)
 
 ```
-normalize(q):
-    n = sqrt(w^2 + x^2 + y^2 + z^2)
-    if n is ~0: return identity       # cannot divide by zero
-    return q / n                      # rotation needs unit length; float error makes it drift off 1
-
-quatToR(q):                           # q assumed normalized
-    build the 3x3 matrix from the formula
-    return R                          # R maps body-frame vectors into the world frame
-
-rotate(R, v):
-    return R * v                      # three dot products, one per output axis
-
-enuToNed(v):                          # optional, for matching the book
-    return [ v.y, v.x, -v.z ]         # N = y, E = x, D = -z
+if dt <= 0 or dt > 0.2:  skip, forget the previous sample
+else if previous exists: v += 0.5 * (a_prev + a_g) * dt     # trapezoid
+else:                    v += a_g * dt                      # first step
 ```
 
-## Estimator state (one estimator per accelerometer)
+It runs separately for the low-g and high-g sensors.
+
+## Barometer velocity (`Estimation/BaroVelocity`)
+
+Least-squares slope of altitude against time over the last 16 accepted samples. Samples less than 0.02 s apart are ignored.
 
 ```
-STATE: bias_body[3], v_world[3]       # a_world is an output of each step
-
-init(G_VEC):
-    v_world = 0, bias_body = 0
-
-calibrateBias(R, f_samples[]):        # board still, many samples
-    f_mean     = average(f_samples)   # averaging cancels random noise, keeps the constant offset
-    f_expected = transpose(R) * G_UP  # what a perfect sensor would read at rest
-    bias_body  = f_mean - f_expected
-    # why body frame: bias belongs to the sensor, so it rotates with the board
-    # caveat: this also absorbs any tilt error in q for this one pose
-    # FrameRef already gives f_mean_b, so bias_body = f_mean_b - transpose(R) * G_UP
-
-update(R, f_body, w_body, dt):
-    if dt <= 0 or dt > DT_MAX: return                  # a bad timestamp would add a huge fake velocity
-    f_corr    = f_body - bias_body                     # remove sensor offset first, in the sensor's axes
-    R_T       = transpose(R)
-    v_body    = R_T * v_world                          # step 2: from the PREVIOUS step's velocity
-    g_body    = R_T * G_VEC                            # step 3
-    wxv       = cross(w_body, v_body)
-    vdot_body = f_corr + g_body - wxv                  # step 4
-    a_world   = rotate(R, wxv) + rotate(R, vdot_body)  # step 5
-    v_world   = v_world + a_world * dt                 # step 6: Euler; trapezoid is a later upgrade
-    # debug check:  a_B = rotate(R, f_corr) + G_VEC;  check_err = |a_world - a_B|  (must be ~0)
-    # check_err catches coding slips in steps 2-5. It does NOT catch a wrong G_VEC sign
-    # or a wrong quaternion direction. Those show up as v_world drifting on a still board.
+v_baro = sum((t_i - t_mean)(h_i - h_mean)) / sum((t_i - t_mean)^2)
 ```
+
+## Kalman filter (`fuse/KalmanVelocity`)
+
+State: height `h` and vertical velocity `v`. Start: `h = v = 0`, `P = identity`.
+
+Predict, every loop, with `a = a_g.z`:
+
+```
+h += v*dt + 0.5*a*dt^2        # h first, so it uses the old v
+v += a*dt
+P00 += dt*(P10 + P01) + dt^2*P11 + ACC_VAR*dt^4/4
+P01 += dt*P11 + ACC_VAR*dt^3/2
+P10 += dt*P11 + ACC_VAR*dt^3/2
+P11 += ACC_VAR*dt^2
+```
+
+Correct, on each successful barometer read, with altitude `z`:
+
+```
+y = z - h
+S = P00 + BARO_VAR
+K0 = P00/S,  K1 = P10/S
+h += K0*y,   v += K1*y
+P11 -= K1*P01
+P10 -= K1*P00
+P01 *= (1 - K0)
+P00 *= (1 - K0)
+```
+
+`ACC_VAR = 0.05` and `BARO_VAR = 0.05` are placeholders to tune.
 
 ## Main loop
 
 ```
-setup():
-    init sensors
-    estBno.init(G_VEC), estAdxl.init(G_VEC)
-
-every loop:
-    read BNO055: quaternion q, accel f_bno [g], gyro w [deg/s]     (ONE read, same moment)
-    read ADXL375: accel [g]
-    f_bno  = f_bno * G_TO_MS2
-    f_adxl = mapAxes(adxl_raw) * G_TO_MS2            # axis map (R_align) + unit convert, from config
-    w_body = w * DEG_TO_RAD
-    R  = quatToR(normalize(q))
-    dt = (t_now - t_prev); t_prev = t_now            # convert the timestamp unit to seconds
-    bnoEst.update(R, f_bno,  w_body, dt)
-    adxlEst.update(R, f_adxl, w_body, dt)            # SAME R for both, so any difference is the accelerometer
-    log raw samples (incl. quaternion) + a_world, v_world, check_err for both
+read high-g, then low-g (accel, gyro, quaternion)
+a_g_low  = R a_b_low  + g_g_low
+a_g_high = R a_b_high + g_g_high          # same R for both
+use high-g for the Kalman predict if any low-g axis > 3.5 g
+predict if 0 < dt < 0.2
+flying = true after 3 samples in a row with |a_g_low| > LATCH_ACC (20 m/s^2)
+if pad reset enabled, not flying, and still (|a_g| < 0.5, |w| < 0.05): zero the accel velocities
+else: integrate the accel velocities
+on baro read: update v_baro, Kalman correct
+read GPS, fill LogRecord, log, flush once per second
 ```
 
-## Barometer check
+`DISABLE_PAD_RESET = true` at present (for elevator and walking tests). The pad reset does not touch the Kalman filter. `lastVBaro` was for the removed filter.
 
-```
-on a FRESH baro reading only (flag baro_new):
-    v_baro = (h_new - h_old) / (t_new - t_old)       # then low-pass it: differencing noisy altitude amplifies noise
-compare v_baro with v_world.z (ENU z is up, so the sign matches dh/dt)
-use as a sanity check first, not as a correction
-```
+## Open items
 
-## Order of work
-
-```
-1. compile, then replay the at-rest log:  v_world must stay near 0
-2. still test on the board, then tilt test (settles G_VEC sign and quaternion direction)
-3. HighG offset correction (calibrateBias), then the second estimator
-4. combine the two accelerometers, add the baro comparison
-```
-
-## Orientation is not a position vector
-
-Orientation is the rotation itself, which is the matrix R.
-Position, velocity and acceleration are the vectors that R rotates.
+1. Fix the build errors above.
+2. Convert to NED (down positive): world frame, `g_g` default, Kalman sign and barometer altitude must change together.
+3. Verify the quaternion direction and world axes with a tilt test.
+4. Initialise the Kalman `h`, `v` and `P` from rest data.
+5. Replay the at-rest log: velocity should stay near 0.
