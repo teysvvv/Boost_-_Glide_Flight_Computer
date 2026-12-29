@@ -14,9 +14,6 @@
 #include "Estimation/BaroVelocity.h"
 #include "fuse/VelocityFusion.h"
 
-// ---- test switches ----
-const bool  DISABLE_PAD_RESET = true;    // true for elevator and walking tests
-const float LATCH_ACC = 20.0f;           // m/s^2; use 1.0 for the walking test
 
 fc::AccelEstimator estLow;
 fc::AccelEstimator estHigh;
@@ -25,11 +22,7 @@ fc::AccelerometerVelocity velHigh;
 fc::BaroVelocity velBaro;
 fc::VelocityFusion fusion;
 
-float lastVBaro = NAN;   // kept between loops
-int baroSamples = 0;
 
-bool flying = false;
-int launchCount = 0;
 uint32_t lastT_us = 0;
 unsigned long lastPrint = 0;
 
@@ -47,20 +40,35 @@ fc::Vec3 lowAccel() {
   return fc::Vec3(a.x * fc::STD_GRAVITY, a.y * fc::STD_GRAVITY, a.z * fc::STD_GRAVITY);
 }
 
+// ADXL375 correction, in g. Replace with your six-face results.
+const float OFF_X = 0.0f, OFF_Y = 0.0f, OFF_Z = 0.0f;
+const float SCALE_X = 1.0f, SCALE_Y = 1.0f, SCALE_Z = 1.0f;
+
 fc::Vec3 highAccel() {
   HighGData h = highG.getData();
-  return fc::Vec3(h.ax * fc::STD_GRAVITY, h.ay * fc::STD_GRAVITY, h.az * fc::STD_GRAVITY);
+  float ax = (h.ax - OFF_X) / SCALE_X;
+  float ay = (h.ay - OFF_Y) / SCALE_Y;
+  float az = (h.az - OFF_Z) / SCALE_Z;
+  return fc::Vec3(ax * fc::STD_GRAVITY, ay * fc::STD_GRAVITY, az * fc::STD_GRAVITY);
 }
 
 fc::Mat3 readR() {
   LowGQuaternion qs = lowG.getQuaternion();
   fc::Quat q = fc::quat_normalize(fc::Quat(qs.qw, qs.qx, qs.qy, qs.qz));
-  return fc::quat_to_R(q);
+  fc::Mat3 R = fc::quat_to_R(q);       // body -> ENU
+
+  fc::Mat3 Rned;                       // body -> NED
+  for (int j = 0; j < 3; j++) {
+    Rned.m[0][j] =  R.m[1][j];         // North = old North
+    Rned.m[1][j] =  R.m[0][j];         // East  = old East
+    Rned.m[2][j] = -R.m[2][j];         // Down  = -Up
+  }
+  return Rned;
 }
 
 void setGravity(fc::AccelEstimator& est, const fc::RestCalibrator& cal, const char* name) {
   fc::RestResult r = cal.result();
-  fc::Vec3 g = r.valid ? r.g_g : fc::Vec3(0.0f, 0.0f, -fc::STD_GRAVITY);
+  fc::Vec3 g = r.valid ? r.g_g : fc::Vec3(0.0f, 0.0f, fc::STD_GRAVITY);
   est.init(g);
   Serial.printf("%s g_g = %.3f %.3f %.3f  %s\n", name, g.x, g.y, g.z,
                 r.valid ? "calibrated" : "FAILED, using default");
@@ -131,8 +139,25 @@ void setup() {
   velLow.reset();
   velHigh.reset();
   velBaro.reset();
-  fusion.reset();
+
+  // initial NED height: average of 50 barometer readings, keep still
+  float sum = 0.0f;
+  int n = 0;
+  for (int i = 0; baroOk && i < 200 && n < 50; i++) {
+    if (barometer.update() == BaroError::NO_ERROR) {
+      sum += -barometer.getAltitude();   // down positive
+      n++;
+    }
+    delay(30);
+  }
+  fusion.reset(n > 0 ? sum / n : 0.0f);
 }
+
+// low-g / high-g selection
+const float TO_HIGH_G = 3.5f;   // g, switch up (low-g clips at 4 g)
+const float TO_LOW_G  = 3.0f;   // g, switch back
+bool useHigh = false;
+int switchCount = 0;
 
 void loop() {
 
@@ -148,8 +173,6 @@ void loop() {
 
   if (lowOk) {
     lowG.update();
-    LowGVec g = lowG.getGyroscope();
-
     fc::Mat3 R = readR();
     agL = estLow.update(lowAccel(), R);
     if (highOk) agH = estHigh.update(highAccel(), R);
@@ -158,29 +181,22 @@ void loop() {
     float dt = (lastT_us == 0) ? 0.0f : (now - lastT_us) * 1e-6f;
     lastT_us = now;
 
-    fc::Vec3 w_b(g.x * 0.0174533f, g.y * 0.0174533f, g.z * 0.0174533f);
     // high-g takes over when any low-g axis nears its 4 g limit (reading is in g)
     LowGVec aRaw = lowG.getAcceleration();
-    bool useHigh = highOk && (fabsf(aRaw.x) > 3.5f || fabsf(aRaw.y) > 3.5f || fabsf(aRaw.z) > 3.5f);
+    float peak = fmaxf(fabsf(aRaw.x), fmaxf(fabsf(aRaw.y), fabsf(aRaw.z)));
+    bool wantSwitch = useHigh ? (peak < TO_LOW_G) : (peak > TO_HIGH_G);
+    switchCount = wantSwitch ? switchCount + 1 : 0;
+    if (switchCount >= (useHigh ? 10 : 2)) {   // 2 samples up, 10 samples down
+      useHigh = !useHigh;
+      switchCount = 0;
+    }
+    if (!highOk) useHigh = false;
     if (dt > 0.0f && dt < 0.2f) {
-      fusion.predict(useHigh ? agH.z : agL.z, dt, lastVBaro);
+      fusion.predict(useHigh ? agH.z : agL.z, dt);
     }
 
-    bool still = (fc::vec_norm(agL) < 0.5f) && (fc::vec_norm(w_b) < 0.05f);
-
-    if (fc::vec_norm(agL) > LATCH_ACC) {
-      if (++launchCount >= 3) flying = true;
-    } else {
-      launchCount = 0;
-    }
-
-    if (!DISABLE_PAD_RESET && !flying && still) {
-      velLow.reset();
-      velHigh.reset();
-    } else {
-      velLow.update(agL, dt);
-      if (highOk) velHigh.update(agH, dt);
-    }
+    velLow.update(agL, dt);
+    if (highOk) velHigh.update(agH, dt);
     vLow = velLow.velocity();
     if (highOk) vHigh = velHigh.velocity();
       Serial.printf("a_g low  %.2f %.2f %.2f | v low  %.2f %.2f %.2f\n",
@@ -193,12 +209,11 @@ void loop() {
 
   if (baroOk) {
     if (barometer.update() == BaroError::NO_ERROR) {
-      vBaro = velBaro.update(barometer.getAltitude(), micros() * 1e-6f);
-      // wait for the fit window to fill (some samples may be skipped, so wait 2x)
-      if (++baroSamples >= 2 * fc::BaroVelocity::N) lastVBaro = vBaro;
-      fusion.correct(barometer.getAltitude());
-      Serial.printf("KF h=%.2f v=%.2f | comp v=%.2f\n",
-                    fusion.kalmanH(), fusion.kalmanV(), fusion.compV());
+      float dBaro = -barometer.getAltitude();   // NED down position, m
+      vBaro = velBaro.update(dBaro, micros() * 1e-6f);
+      fusion.correct(dBaro);
+      Serial.printf("KF h=%.2f v=%.2f\n",
+                    fusion.kalmanH(), fusion.kalmanV());
         Serial.printf("baro  alt=%.2f m  p=%.2f hPa  v=%.2f m/s\n",
                       barometer.getAltitude(), barometer.getPressure(), vBaro);
     }
@@ -253,7 +268,7 @@ void loop() {
     rec.vBaro = vBaro;
     rec.kf_h   = fusion.kalmanH();
     rec.kf_v   = fusion.kalmanV();
-    rec.comp_v = fusion.compV();
+    rec.use_high = useHigh ? 1 : 0;
 
     if (baroOk) {
       rec.pressure    = barometer.getPressure();
@@ -272,9 +287,9 @@ void loop() {
     rec.gps_sats = fix ? gps.getNumSats() : 0;
     rec.gps_hdop = fix ? gps.getHDOP() : NAN;
 
-    rec.gps_pos_x           = home ? gps.getPosX()           : NAN;
-    rec.gps_pos_y           = home ? gps.getPosY()           : NAN;
-    rec.gps_pos_z           = home ? gps.getPosZ()           : NAN;
+    rec.gps_pos_x           = home ? gps.getPosY()           : NAN;   // North
+    rec.gps_pos_y           = home ? gps.getPosX()           : NAN;   // East
+    rec.gps_pos_z           = home ? -gps.getPosZ()          : NAN;   // Down
     rec.gps_bearing         = home ? gps.getBearing()        : NAN;
     rec.gps_max_z           = home ? gps.getMaxZ()           : NAN;
     rec.gps_ground_distance = home ? gps.getGroundDistance() : NAN;
