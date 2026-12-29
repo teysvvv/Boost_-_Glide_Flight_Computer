@@ -2,14 +2,12 @@
 
 namespace fc {
 
-void VelocityFusion::reset() {
-    kalman_.reset();
-    comp_.reset();
+void VelocityFusion::reset(float h0) {
+    kalman_.reset(h0);
 }
 
-void VelocityFusion::predict(float a, float dt, float vBaro) {
+void VelocityFusion::predict(float a, float dt) {
     kalman_.predict(a, dt);
-    comp_.update(a, dt, vBaro);
 }
 
 void VelocityFusion::correct(float baroAlt) {
