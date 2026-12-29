@@ -23,7 +23,8 @@ struct LogRecord {
     float vLow_x, vLow_y, vLow_z;       // low-g global velocity, m/s
     float vHigh_x, vHigh_y, vHigh_z;    // high-g global
     float vBaro;                        // barometric vertical velocity, m/s
-    float kf_h, kf_v, comp_v;           // fused height and velocities  
+    int use_high;                      // 1 = filter used high-g
+    float kf_h, kf_v;           // fused height and velocity  
     float pressure, temperature, altitude;
     float gps_lat, gps_lon, gps_alt;
     int   gps_sats;                        // was float, but printed with %d
