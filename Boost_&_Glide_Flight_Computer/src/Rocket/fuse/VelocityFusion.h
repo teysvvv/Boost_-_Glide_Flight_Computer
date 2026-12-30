@@ -1,6 +1,5 @@
 #pragma once
 #include "KalmanVelocity.h"
-#include "ComplementaryVelocity.h"
 
 // Runs both filters on the same data so they can be compared
 namespace fc {
