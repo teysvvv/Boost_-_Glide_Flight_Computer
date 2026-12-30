@@ -21,7 +21,7 @@ struct LowGVec {         // just 3 numbers, so a getter can return them together
 };
 
 struct LowGQuaternion {
-  float w, x, y, z; // quaternion components
+  float qw, qx, qy, qz; // quaternion components
 };
 struct LowGOrientation {
   float roll, pitch, yaw; // degrees
@@ -37,7 +37,7 @@ public:
     LowGVec getMagnetic() const { return {mx, my, mz}; }
     LowGData getData() const { return {ax, ay, az, gx, gy, gz, mx, my, mz, timestamp}; }
     LowGOrientation getOrientation() const { return {roll, pitch, yaw}; }
-    LowGQuaternion getQuaternion() const { return {w, x, y, z}; }
+    LowGQuaternion getQuaternion() const { return {qw, qx, qy, qz}; }
 
 
 private:
