@@ -4,10 +4,11 @@ namespace fc {
 
 class KalmanVelocity {
 public:
-    void reset() {
+    void reset(float h0) {
         //P00 VARIANCE OF HEIGHT
         //P11 VARIANCE OF VELOCITY
-        h_ = v_ = 0.0f;
+        h_ = h0; 
+        v_ = 0.0f;
         P00_ = P11_ = 1.0f; //heigh and velocity variance might be off for 1m 
         P01_ = P10_ = 0.0f; //two errors tgt
     }
