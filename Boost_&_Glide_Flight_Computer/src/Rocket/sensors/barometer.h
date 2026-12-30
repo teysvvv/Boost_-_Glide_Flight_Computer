@@ -29,6 +29,8 @@ private:
   static float pressureToAltitude(float p_hpa, float p0_hpa);
 
   Adafruit_BME280 bme_;
+  void configureSensor();
+  uint8_t bad_count_ = 0
   float pressure_ = 0.0f;
   float temperature_ = 0.0f;
   float altitude_ = 0.0f;
