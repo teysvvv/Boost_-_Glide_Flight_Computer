@@ -2,16 +2,20 @@
 
 Barometer barometer;
 
+void Barometer::configureSensor() {                                  // NEW
+  bme_.setSampling(Adafruit_BME280::MODE_NORMAL,   // measure continuously
+                   Adafruit_BME280::SAMPLING_X1,   // temperature
+                   Adafruit_BME280::SAMPLING_X4,   // pressure
+                   Adafruit_BME280::SAMPLING_NONE, // humidity (not needed)
+                   Adafruit_BME280::FILTER_OFF,    // filter adds lag
+                    Adafruit_BME280::STANDBY_MS_0_5);
+}
+
 BaroError Barometer::init(TwoWire& wire) {
   if (!bme_.begin(BME280_I2C_ADDR, &wire)) {
     return BaroError::CANNOT_CONNECT_BME280;
   }
-  bme_.setSampling(Adafruit_BME280::MODE_NORMAL,  //measure continuously so fresh values keeps coming
-                   Adafruit_BME280::SAMPLING_X1,     // temperature
-                   Adafruit_BME280::SAMPLING_X4,     // pressure
-                   Adafruit_BME280::SAMPLING_NONE,   // humidity (not needed)
-                   Adafruit_BME280::FILTER_OFF,      // filter adds lag
-                    Adafruit_BME280::STANDBY_MS_0_5);
+  configureSensor();                                                 // CHANGED
   return BaroError::NO_ERROR;
 }
 
@@ -19,7 +23,7 @@ BaroError Barometer::init(TwoWire& wire) {
 BaroError Barometer::readSample(float& p_hpa, float& t_c, float& h_rh) {
   p_hpa = bme_.readPressure() / 100.0f;   // Pa -> hPa
   t_c   = bme_.readTemperature();
-  h_rh = bme_.readHumidity();
+  h_rh  = bme_.readHumidity();
   if (isnan(p_hpa) || isnan(t_c) || p_hpa < 300.0f || p_hpa > 1100.0f) {
     return BaroError::READ_FAILED;
   }
@@ -51,9 +55,21 @@ BaroError Barometer::update() {
 
   float p, t, h;
   BaroError err = readSample(p, t, h);
-  if (err != BaroError::NO_ERROR) {
+
+  if (err == BaroError::NO_ERROR && pressure_ > 0.0f) {              // NEW
+    float gap = (micros() - timestamp_us_) * 1e-6f;
+    float limit = fminf(5.0f + 40.0f * gap, 100.0f);
+    if (fabsf(p - pressure_) > limit) err = BaroError::READ_FAILED;
+  }
+
+  if (err != BaroError::NO_ERROR) {                                  // CHANGED
+    if (++bad_count_ >= 5) {
+      configureSensor();
+      bad_count_ = 0;
+    }
     return err;                 // keep the last good values untouched
   }
+  bad_count_ = 0;                                                    // NEW
 
   pressure_ = p;
   temperature_ = t;
