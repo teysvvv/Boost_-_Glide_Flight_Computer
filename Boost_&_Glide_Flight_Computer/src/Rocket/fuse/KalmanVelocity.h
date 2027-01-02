@@ -4,7 +4,7 @@ namespace fc {
 
 class KalmanVelocity {
 public:
-    void reset(float h0) {
+    void reset(float h0 = 0.0f) {
         //P00 VARIANCE OF HEIGHT
         //P11 VARIANCE OF VELOCITY
         h_ = h0; 

@@ -13,7 +13,11 @@
 #include "Estimation/AccelerometerVelocity.h"
 #include "Estimation/BaroVelocity.h"
 #include "fuse/VelocityFusion.h"
+#include "FSM/FlightFSM.h"
 
+fc::FlightFSM fsm;
+bool pyroOn = false;
+uint32_t pyroStart = 0;
 
 fc::AccelEstimator estLow;
 fc::AccelEstimator estHigh;
@@ -22,9 +26,7 @@ fc::AccelerometerVelocity velHigh;
 fc::BaroVelocity velBaro;
 fc::VelocityFusion fusion;
 
-
 uint32_t lastT_us = 0;
-unsigned long lastPrint = 0;
 
 DataLogger logger;
 bool loggerOk = false;
@@ -34,6 +36,12 @@ bool highOk = false;
 bool lowOk = false;
 bool baroOk = false;
 bool gpsOk = false;
+
+// low-g / high-g selection
+const float TO_HIGH_G = 3.5f;   // g, switch up (low-g clips at 4 g)
+const float TO_LOW_G  = 3.0f;   // g, switch back
+bool useHigh = false;
+int switchCount = 0;
 
 fc::Vec3 lowAccel() {
   LowGVec a = lowG.getAcceleration();
@@ -97,6 +105,9 @@ void calibrateGravity() {
 }
 
 void setup() {
+  digitalWrite(PYRO_PIN, LOW);
+  pinMode(PYRO_PIN, OUTPUT);
+  pinMode(ARM_PIN, INPUT_PULLDOWN);
   Serial.begin(115200);
   Wire.begin(I2C_PIN_SDA, I2C_PIN_SCL);
   SPI.begin(SD_SCK_PIN, SD_MISO_PIN, SD_MOSI_PIN, SD_CS_PIN);
@@ -150,17 +161,9 @@ void setup() {
     }
     delay(30);
   }
-  fusion.reset(n > 0 ? sum / n : 0.0f);
 }
 
-// low-g / high-g selection
-const float TO_HIGH_G = 3.5f;   // g, switch up (low-g clips at 4 g)
-const float TO_LOW_G  = 3.0f;   // g, switch back
-bool useHigh = false;
-int switchCount = 0;
-
 void loop() {
-
   fc::Vec3 agL(NAN, NAN, NAN);
   fc::Vec3 agH(NAN, NAN, NAN);
   fc::Vec3 vLow(NAN, NAN, NAN);
@@ -199,11 +202,12 @@ void loop() {
     if (highOk) velHigh.update(agH, dt);
     vLow = velLow.velocity();
     if (highOk) vHigh = velHigh.velocity();
-      Serial.printf("a_g low  %.2f %.2f %.2f | v low  %.2f %.2f %.2f\n",
-                    agL.x, agL.y, agL.z, vLow.x, vLow.y, vLow.z);
-      if (highOk) {
-        Serial.printf("a_g high %.2f %.2f %.2f | v high %.2f %.2f %.2f\n",
-                      agH.x, agH.y, agH.z, vHigh.x, vHigh.y, vHigh.z);
+
+    Serial.printf("a_g low  %.2f %.2f %.2f | v low  %.2f %.2f %.2f\n",
+                  agL.x, agL.y, agL.z, vLow.x, vLow.y, vLow.z);
+    if (highOk) {
+      Serial.printf("a_g high %.2f %.2f %.2f | v high %.2f %.2f %.2f\n",
+                    agH.x, agH.y, agH.z, vHigh.x, vHigh.y, vHigh.z);
     }
   }
 
@@ -212,24 +216,52 @@ void loop() {
       float dBaro = -barometer.getAltitude();   // NED down position, m
       vBaro = velBaro.update(dBaro, micros() * 1e-6f);
       fusion.correct(dBaro);
-      Serial.printf("KF h=%.2f v=%.2f\n",
-                    fusion.kalmanH(), fusion.kalmanV());
-        Serial.printf("baro  alt=%.2f m  p=%.2f hPa  v=%.2f m/s\n",
-                      barometer.getAltitude(), barometer.getPressure(), vBaro);
+      Serial.printf("KF h=%.2f v=%.2f\n", fusion.kalmanH(), fusion.kalmanV());
+      Serial.printf("baro  alt=%.2f m  p=%.2f hPa  v=%.2f m/s\n",
+                    barometer.getAltitude(), barometer.getPressure(), vBaro);
     }
   }
 
   if (gpsOk) {
     gps.update();
-      if (gps.hasValidFix()) {
-        Serial.printf("GPS   lat=%.6f lon=%.6f sats=%d\n",
-                      gps.getLat(), gps.getLon(), gps.getNumSats());
-      } else {
-        Serial.println("GPS   no valid fix");
-      }
-}
+    if (gps.hasValidFix()) {
+      if (!gps.hasHome()) gps.saveHome();   // first good fix = launch pad
+      Serial.printf("GPS   lat=%.6f lon=%.6f sats=%d\n",
+                    gps.getLat(), gps.getLon(), gps.getNumSats());
+    } else {
+      Serial.println("GPS   no valid fix");
+    }
+  }
 
-  if (loggerOk) {
+  // ---- state machine (all values up positive) ----
+  fc::FsmInput in;
+  in.t_ms      = millis();
+  in.sensorsOk = lowOk && highOk && baroOk && loggerOk;
+  in.pinPulled = digitalRead(ARM_PIN) == HIGH;
+  in.h = -fusion.kalmanH();                  // NED down -> up
+  in.v = -fusion.kalmanV();
+  in.a = -(useHigh ? agH.z : agL.z);
+
+  const fc::FlightState before = fsm.state();
+  fsm.update(in);
+  if (fsm.state() != before) Serial.printf("STATE -> %s\n", fsm.name());
+
+  if (before != fc::FlightState::Land && fsm.state() == fc::FlightState::Land) {
+    logger.flush();   // save the last rows
+  }
+
+  if (fsm.takeDeployRequest()) {
+    digitalWrite(PYRO_PIN, HIGH);
+    pyroOn = true;
+    pyroStart = millis();
+  }
+  if (pyroOn && millis() - pyroStart >= PYRO_PULSE_MS) {
+    digitalWrite(PYRO_PIN, LOW);
+    pyroOn = false;
+  }
+
+  // ---- logging, Armed until Land ----
+  if (loggerOk && fsm.logging()) {
     LogRecord rec;
     rec.timestamp = millis();
     if (highOk) {
@@ -251,23 +283,20 @@ void loop() {
       rec.lowG_roll = o.roll;
       rec.lowG_pitch = o.pitch;
       rec.lowG_yaw = o.yaw;
-      rec.agLow_x  = agL.x;  rec.agLow_y  = agL.y;  rec.agLow_z  = agL.z;
-      rec.agHigh_x = agH.x;  rec.agHigh_y = agH.y;  rec.agHigh_z = agH.z;
-      rec.vLow_x  = vLow.x;  rec.vLow_y  = vLow.y;  rec.vLow_z  = vLow.z;
-      rec.vHigh_x = vHigh.x; rec.vHigh_y = vHigh.y; rec.vHigh_z = vHigh.z;
     } else {
       rec.lowG_ax = rec.lowG_ay = rec.lowG_az = NAN;
       rec.lowG_gx = rec.lowG_gy = rec.lowG_gz = NAN;
       rec.lowG_mx = rec.lowG_my = rec.lowG_mz = NAN;
       rec.lowG_roll = rec.lowG_pitch = rec.lowG_yaw = NAN;
-      rec.agLow_x  = rec.agLow_y  = rec.agLow_z  = NAN;
-      rec.agHigh_x = rec.agHigh_y = rec.agHigh_z = NAN;
-      rec.vLow_x  = rec.vLow_y  = rec.vLow_z  = NAN;
-      rec.vHigh_x = rec.vHigh_y = rec.vHigh_z = NAN;
     }
+    // these are already NAN when a sensor is missing
+    rec.agLow_x  = agL.x;  rec.agLow_y  = agL.y;  rec.agLow_z  = agL.z;
+    rec.agHigh_x = agH.x;  rec.agHigh_y = agH.y;  rec.agHigh_z = agH.z;
+    rec.vLow_x  = vLow.x;  rec.vLow_y  = vLow.y;  rec.vLow_z  = vLow.z;
+    rec.vHigh_x = vHigh.x; rec.vHigh_y = vHigh.y; rec.vHigh_z = vHigh.z;
     rec.vBaro = vBaro;
-    rec.kf_h   = fusion.kalmanH();
-    rec.kf_v   = fusion.kalmanV();
+    rec.kf_h  = fusion.kalmanH();
+    rec.kf_v  = fusion.kalmanV();
     rec.use_high = useHigh ? 1 : 0;
 
     if (baroOk) {
